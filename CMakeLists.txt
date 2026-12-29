@@ -20,32 +20,43 @@ set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I ${CMAKE_SOURCE_DIR}")
 # Allow includes like "sys/..." and "kernel/..." from any source file.
 target_include_directories(cmi PRIVATE src)
 
-# --- raylib: use a locally installed static build if present, otherwise
-#     fall back to building it from sources via FetchContent ---
-find_package(raylib QUIET)
-
-if(raylib_FOUND)
-    # Local package found. Note: the MSYS2 raylib package is built SHARED,
-    # so this path links raylib.dll and the exe is NOT fully static.
-    message(STATUS "raylib: using system package")
-    target_link_libraries(cmi PRIVATE raylib)
-else()
-    message(STATUS "raylib: not found, fetching static build from sources")
-    include(FetchContent)
-    set(BUILD_EXAMPLES    OFF CACHE BOOL "" FORCE)
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(raylib
-        GIT_REPOSITORY https://github.com/raysan5/raylib.git
-        GIT_TAG 5.5
-    )
-    FetchContent_MakeAvailable(raylib)
-    target_link_libraries(cmi PRIVATE raylib)
-endif()
+# --- raylib: system package only (no fetching, no vendored sources) ---
+find_package(raylib REQUIRED)
 
 target_link_libraries(cmi PRIVATE
+    raylib
     powrprof
     ole32 oleaut32 uuid wbemuuid
-)
+    # libstdc++ and winpthread must be linked as ONE static group, after
+    # the normal libraries: plain -static-libstdc++ leaves winpthread
+    # dynamic because the gcc driver appends -lwinpthread last, after
+    # libstdc++.a has already produced unresolved pthread references.
+    "-Wl,-Bstatic,-lstdc++,-lwinpthread,-Bdynamic")
 
-# Fully static exe: no libstdc++/libgcc/winpthread DLL dependency
-target_link_options(cmi PRIVATE -static -static-libgcc -static-libstdc++)
+# libgcc statically; libstdc++/winpthread are handled by the group above.
+target_link_options(cmi PRIVATE -static-libgcc)
+
+# --- Copy runtime DLLs (raylib, glfw) next to the exe so it runs
+#     directly from the build directory ---
+find_file(RAYLIB_DLL NAMES libraylib.dll raylib.dll
+    HINTS "$ENV{MINGW_PREFIX}/bin" /mingw64/bin /usr/bin)
+find_file(GLFW_DLL NAMES glfw3.dll libglfw3.dll
+    HINTS "$ENV{MINGW_PREFIX}/bin" /mingw64/bin /usr/bin)
+
+set(RUNTIME_DLLS "")
+if(RAYLIB_DLL)
+    list(APPEND RUNTIME_DLLS "${RAYLIB_DLL}")
+endif()
+if(GLFW_DLL)
+    list(APPEND RUNTIME_DLLS "${GLFW_DLL}")
+endif()
+
+if(RUNTIME_DLLS)
+    add_custom_command(TARGET cmi POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${RUNTIME_DLLS} $<TARGET_FILE_DIR:cmi>
+        COMMENT "Copying raylib/glfw runtime DLLs next to cmi.exe")
+    message(STATUS "Runtime DLLs to copy: ${RUNTIME_DLLS}")
+else()
+    message(WARNING "raylib/glfw DLLs not found in PATH; the exe will rely on PATH at runtime")
+endif()
