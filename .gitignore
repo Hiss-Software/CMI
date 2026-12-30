@@ -31,3 +31,4 @@ install_manifest.txt
 # --- OS junk ---
 Thumbs.db
 desktop.ini
+.ninja_lock
