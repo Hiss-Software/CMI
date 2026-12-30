@@ -72,7 +72,7 @@ std::wstring WinRing0SysPath() { return Extract(IDR_WINRING0_SYS, L"WinRing0x64.
 std::wstring EnsureWinRing0() {
     std::wstring dll = WinRing0DllPath();
     if (dll.empty()) return {};
-    WinRing0SysPath(); // .sys нужен только для CreateService, но пусть лежит рядом
+    WinRing0SysPath();
     size_t p = dll.find_last_of(L"\\/");
     return p == std::wstring::npos ? L"" : dll.substr(0, p);
 }

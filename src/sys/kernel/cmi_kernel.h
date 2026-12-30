@@ -22,19 +22,20 @@ struct KernelAccess {
     typedef DWORD (WINAPI* FnReadIoPortDword)(unsigned short);
     typedef VOID  (WINAPI* FnWriteIoPortByte)(unsigned short, BYTE);
     typedef VOID  (WINAPI* FnSetPciAddress)(BYTE, BYTE, BYTE);
-    typedef DWORD (WINAPI* FnReadPciConfigDword)(BYTE, BYTE);
-    typedef BOOL  (WINAPI* FnReadPciConfigByte)(BYTE, BYTE, BYTE*);
+    typedef DWORD (WINAPI* FnReadPciConfigDword)(DWORD, BYTE);
+    typedef BOOL  (WINAPI* FnWritePciConfigDword)(DWORD, BYTE, DWORD);
 
-    FnInitializeOls     InitializeOls      = nullptr;
-    FnDeinitializeOls   DeinitializeOls    = nullptr;
-    FnGetDllStatus      GetDllStatus       = nullptr;
-    FnReadMsr           ReadMsr            = nullptr;
-    FnReadIoPortByte    ReadIoPortByte     = nullptr;
-    FnReadIoPortWord    ReadIoPortWord     = nullptr;
-    FnReadIoPortDword   ReadIoPortDword    = nullptr;
-    FnWriteIoPortByte   WriteIoPortByte    = nullptr;
-    FnSetPciAddress     SetPciAddress      = nullptr;
-    FnReadPciConfigDword ReadPciConfigDword = nullptr;
+    FnInitializeOls      InitializeOls       = nullptr;
+    FnDeinitializeOls    DeinitializeOls     = nullptr;
+    FnGetDllStatus       GetDllStatus        = nullptr;
+    FnReadMsr            ReadMsr             = nullptr;
+    FnReadIoPortByte     ReadIoPortByte      = nullptr;
+    FnReadIoPortWord     ReadIoPortWord      = nullptr;
+    FnReadIoPortDword    ReadIoPortDword     = nullptr;
+    FnWriteIoPortByte    WriteIoPortByte     = nullptr;
+    FnSetPciAddress      SetPciAddress       = nullptr;
+    FnReadPciConfigDword ReadPciConfigDword  = nullptr;
+    FnWritePciConfigDword WritePciConfigDword = nullptr;
 
     // SMBus helpers using port I/O (common Intel PCH layout).
     bool SmBusWordRead(unsigned short io, unsigned char dev7,
@@ -65,20 +66,22 @@ struct KernelAccess {
         auto load = [&](const char* name, void** dst) {
             *dst = (void*)GetProcAddress(dll, name);
         };
-        load("InitializeOls",      (void**)&InitializeOls);
-        load("DeinitializeOls",    (void**)&DeinitializeOls);
-        load("GetDllStatus",       (void**)&GetDllStatus);
-        load("ReadMsr",            (void**)&ReadMsr);
-        load("ReadIoPortByte",     (void**)&ReadIoPortByte);
-        load("ReadIoPortWord",     (void**)&ReadIoPortWord);
-        load("ReadIoPortDword",    (void**)&ReadIoPortDword);
-        load("WriteIoPortByte",    (void**)&WriteIoPortByte);
-        load("SetPciAddress",      (void**)&SetPciAddress);
-        load("ReadPciConfigDword", (void**)&ReadPciConfigDword);
+        load("InitializeOls",        (void**)&InitializeOls);
+        load("DeinitializeOls",      (void**)&DeinitializeOls);
+        load("GetDllStatus",         (void**)&GetDllStatus);
+        load("ReadMsr",              (void**)&ReadMsr);
+        load("ReadIoPortByte",       (void**)&ReadIoPortByte);
+        load("ReadIoPortWord",       (void**)&ReadIoPortWord);
+        load("ReadIoPortDword",      (void**)&ReadIoPortDword);
+        load("WriteIoPortByte",      (void**)&WriteIoPortByte);
+        load("SetPciAddress",        (void**)&SetPciAddress);
+        load("ReadPciConfigDword",   (void**)&ReadPciConfigDword);
+        load("WritePciConfigDword",  (void**)&WritePciConfigDword);
 
         if (!InitializeOls || !DeinitializeOls || !GetDllStatus || !ReadMsr
             || !ReadIoPortByte || !ReadIoPortWord || !ReadIoPortDword
-            || !WriteIoPortByte || !SetPciAddress || !ReadPciConfigDword) {
+            || !WriteIoPortByte || !SetPciAddress || !ReadPciConfigDword
+            || !WritePciConfigDword) {
             lastError = "missing exports (check dll version)";
             return false;
         }
@@ -117,10 +120,20 @@ struct KernelAccess {
         return v;
     }
 
+    // NOTE: WinRing0's SetPciAddress takes bus/dev/fn as SEPARATE bytes.
+    // The previous packed-address call was truncated to BYTE and pointed
+    // at the wrong device.
     unsigned long PciDword(unsigned bus, unsigned dev, unsigned fn, unsigned off) {
         if (!ok) return 0;
-        SetPciAddress((BYTE)((bus << 8) | (dev << 3) | fn), 0, 0);
-        return ReadPciConfigDword(0, (BYTE)(off & 0xFC));
+        SetPciAddress((BYTE)bus, (BYTE)dev, (BYTE)fn);
+        return ReadPciConfigDword((DWORD)off, 4);
+    }
+
+    void PciWriteDword(unsigned bus, unsigned dev, unsigned fn, unsigned off,
+                       unsigned long val) {
+        if (!ok) return;
+        SetPciAddress((BYTE)bus, (BYTE)dev, (BYTE)fn);
+        WritePciConfigDword((DWORD)off, 4, (DWORD)val);
     }
 };
 

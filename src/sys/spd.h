@@ -2,16 +2,23 @@
 #include <string>
 #include <vector>
 
-struct SpdInfo {
-    unsigned char i2cAddr = 0;
-    std::string type;      // DDR4 / DDR3 / DDR5
-    unsigned sizeMB = 0;
-    unsigned speedMTs = 0;
-    unsigned tCL = 0, tRCD = 0, tRP = 0, tRAS = 0;
-    unsigned jedecCL = 0;
-    unsigned ranks = 0;
-    unsigned voltageMv = 0;
-    bool xmp = false;
+namespace spd {
+
+struct Info {
+    bool     present = false;
+    bool     xmp = false;
+    int      type = 0;              // 3=DDR3, 4=DDR4, 5=DDR5; 0 = unrecognized
+    unsigned capacityMb = 0;
+    unsigned ratedMts = 0;          // rated speed, MT/s
+    unsigned cl = 0, trcd = 0, trp = 0, tras = 0; // in clock cycles
+    float    tckNs = 0.f;           // tCKmin, ns
+    char     partNumber[24] = {};
+    unsigned manufacturerId = 0;    // JEP106: bank << 8 | id
+    unsigned char raw[512] = {};    // raw dump (debug / verification)
+    unsigned rawSize = 0;
 };
 
-bool SpdScan(std::vector<SpdInfo>& out);
+// Reads all SPD slots through SMBus. Empty result = no SMBus controller found.
+std::vector<Info> ReadAll();
+
+} // namespace spd

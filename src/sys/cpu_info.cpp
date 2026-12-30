@@ -1,6 +1,10 @@
 ﻿#define _WIN32_WINNT 0x0601
 #include "cpu_info.h"
 
+#include "temp.h"
+#include "spd.h"
+#include "kernel/cmi_kernel.h"
+
 #include <windows.h>
 #include <powrprof.h>
 
@@ -816,6 +820,17 @@ static void ReadOs(CpuInfo& c) {
                 + (display.empty() ? "" : " (" + display + ")");
 }
 
+// ---------- Temperature / SPD storage ----------
+
+// Temps refresh on every dynamic tick; SPD is read once (a full DDR5 read
+// is hundreds of SMBus transactions and the data is static).
+static std::vector<temp::Reading> gTemps;
+static std::vector<spd::Info>     gSpd;
+static int gSpdRetries = 5; // retry for the first few ticks (e.g. started non-elevated)
+
+const std::vector<temp::Reading>& CpuTemps() { return gTemps; }
+const std::vector<spd::Info>&     CpuSpd()   { return gSpd; }
+
 // ---------- Public API ----------
 
 CpuInfo CollectCpuInfo() {
@@ -890,4 +905,22 @@ void CpuInfo::RefreshDynamic() {
     ReadMemory(total, freeB);
     ramTotalMB = total;
     ramFreeMB  = freeB;
+
+    // One-time driver init (no-op when already initialized; records an
+    // error string when not elevated, temps/SPD then fall back gracefully).
+    static bool kernelTried = false;
+    if (!kernelTried) {
+        kernelTried = true;
+        gKernel.Init();
+    }
+
+    // Temps: every tick (MSR read / two PCI writes - cheap).
+    temp::Refresh(*this, gTemps);
+
+    // SPD: once. A full DDR5 module read is 256 word transactions per slot;
+    // doing that on a 0.5 s tick would stall the SMBus and the UI thread.
+    if (gSpd.empty() && gSpdRetries > 0) {
+        --gSpdRetries;
+        gSpd = spd::ReadAll();
+    }
 }

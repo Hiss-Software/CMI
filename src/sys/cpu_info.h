@@ -3,6 +3,10 @@
 #include <vector>
 #include <cstdint>
 
+// Forward declarations: full headers live in their own .cpp files.
+namespace temp { struct Reading; }
+namespace spd   { struct Info;   }
+
 struct CacheInfo {
     std::string name;     // "L1 Data", "L1 Instruction", "L2", "L3"
     std::size_t sizeKB = 0;
@@ -138,3 +142,9 @@ struct CpuInfo {
 };
 
 CpuInfo CollectCpuInfo();
+
+// Accessors for live temperature and SPD data (filled by RefreshDynamic /
+// a one-time SMBus scan). Defined in cpu_info.cpp; the returned vectors
+// are empty when the kernel driver is unavailable (not run as Administrator).
+const std::vector<temp::Reading>& CpuTemps();
+const std::vector<spd::Info>&     CpuSpd();

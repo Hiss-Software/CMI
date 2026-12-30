@@ -1,168 +1,171 @@
-﻿#define _WIN32_WINNT 0x0601
-#include "temp.h"
+﻿#include "temp.h"
+#include "cpu_info.h"
 #include "kernel/cmi_kernel.h"
 
 #include <windows.h>
-#include <objbase.h>
 #include <wbemidl.h>
-#include <intrin.h>
-#include <cstring>
-
 #include <cstdio>
-#include <string>
-#include <vector>
 
-// ---------- State ----------
+namespace temp {
 
-static IWbemServices* g_wmiSvc = nullptr;
-static bool g_isIntel = false;
-static bool g_isAmd   = false;
-static unsigned g_cores = 0;
+// ---------------- Intel: MSR per logical core ----------------
+static bool IntelPerCore(const CpuInfo& cpu, std::vector<Reading>& out) {
+    if (!gKernel.ok) return false;
 
-// ---------- Detect CPU vendor and core count ----------
+    // TjMax lives in MSR 0x1A2 bits 23:16 (same on every core).
+    unsigned long long tj = gKernel.Msr(0, 0x1A2);
+    int tjmax = (int)((tj >> 16) & 0xFF);
+    if (tjmax <= 0 || tjmax > 200) return false;
 
-static void DetectCpu() {
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    char vend[13] = {};
-    std::memcpy(vend + 0, &regs[1], 4);
-    std::memcpy(vend + 4, &regs[3], 4);
-    std::memcpy(vend + 8, &regs[2], 4);
-    g_isIntel = std::string_view(vend) == "GenuineIntel";
-    g_isAmd   = std::string_view(vend) == "AuthenticAMD";
-
-    // Logical core count from the active processor mask.
-    unsigned n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    g_cores = n > 0 && n <= 1024 ? n : 0;
+    bool got = false;
+    for (unsigned lc = 0; lc < cpu.logicalCores; ++lc) {
+        unsigned long long v = gKernel.Msr(lc, 0x19C);
+        if (!v) continue;
+        float t = (float)tjmax - (float)((v >> 16) & 0x7F);
+        if (t < -10.0f || t > 140.0f) continue;
+        bool dup = false;                    // HT siblings report the same value
+        for (const Reading& r : out)
+            if (r.celsius == t && r.core >= 0) { dup = true; break; }
+        if (dup) continue;
+        Reading rd{ t, (int)lc, "" };
+        std::snprintf(rd.label, sizeof rd.label, "Core %u", lc);
+        out.push_back(rd);
+        got = true;
+    }
+    return got;
 }
 
-// ---------- WMI: ACPI thermal zones ----------
-
-static std::string WtoUtf8(const wchar_t* w) {
-    if (!w) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string s((size_t)n - 1, 0);
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
+// ---------------- AMD Zen (F17h/F19h): Tctl per CCD via SMN ----------------
+// SMN access goes through the Data Fabric: write the SMN address to
+// 0:18.0 offset 0x60, read the value from 0:18.0 offset 0x64.
+// THM_TCON_CUR_TMP = 0x59800; multi-CCD chips expose one instance per CCD
+// at 0x59800 + 0x100000 * ccd. Bits 30:21 = temperature, 0.125 C steps,
+// virtual offset -49 C.
+static bool SmnRead(unsigned addr, unsigned& val) {
+    if (!gKernel.ok) return false;
+    gKernel.PciWriteDword(0, 0x18, 0, 0x60, addr);
+    val = gKernel.PciDword(0, 0x18, 0, 0x64);
+    return true;
 }
 
-static bool WmiInit() {
-    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
-        return false;
+static float SmnTemp(unsigned v) {
+    return (float)((v >> 21) & 0x7FF) * 0.125f - 49.0f;
+}
 
-    HRESULT hr = CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
-        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
-        nullptr, EOAC_NONE, nullptr);
-    if (FAILED(hr) && hr != RPC_E_TOO_LATE)
-        return false;
+static bool AmdZen(const CpuInfo& cpu, std::vector<Reading>& out) {
+    if (cpu.displayFamily < 23) return false;    // Zen: family 17h/19h and newer
+    bool   got = false;
+    float  seen[8];
+    int    n = 0;
+    for (unsigned ccd = 0; ccd < 8; ++ccd) {
+        unsigned v;
+        if (!SmnRead(0x59800u + 0x100000u * ccd, v)) break;
+        float t = SmnTemp(v);
+        if (t < -40.0f || t > 125.0f) break;
+        bool dup = false;
+        for (int i = 0; i < n; ++i) if (seen[i] == t) dup = true;
+        if (!dup) {
+            seen[n++] = t;
+            Reading rd{ t, (int)ccd, "" };
+            std::snprintf(rd.label, sizeof rd.label, "CCD %u (Tctl)", ccd);
+            out.push_back(rd);
+            got = true;
+        }
+    }
+    if (!got) {                                  // at least report Tctl of CCD0
+        unsigned v;
+        if (SmnRead(0x59800u, v)) {
+            Reading rd{ SmnTemp(v), -1, "" };
+            std::snprintf(rd.label, sizeof rd.label, "Tctl");
+            out.push_back(rd);
+            got = true;
+        }
+    }
+    return got;
+}
 
+// ---------------- AMD pre-Zen (K8..K15): 0:18.3 / 0xA4 ----------------
+// Bits 31:21 of the northbridge temperature register, 0.125 C steps,
+// already in Celsius (no -49 offset on pre-Zen).
+static bool AmdPreZen(std::vector<Reading>& out) {
+    if (!gKernel.ok) return false;
+    unsigned v = gKernel.PciDword(0, 0x18, 3, 0xA4);
+    if (!v) return false;
+    float t = (float)((v >> 21) & 0x7FF) * 0.125f;
+    if (t < -40.0f || t > 125.0f) return false;
+    Reading rd{ t, -1, "" };
+    std::snprintf(rd.label, sizeof rd.label, "CPU (NB 0xA4)");
+    out.push_back(rd);
+    return true;
+}
+
+// ---------------- Fallback: ACPI thermal zones via WMI ----------------
+static bool WmiAcpiZones(std::vector<Reading>& out) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool uninit = SUCCEEDED(hr) && hr != RPC_E_CHANGED_MODE;
+    bool ok = false;
     IWbemLocator* loc = nullptr;
-    hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
-                          IID_IWbemLocator, (void**)&loc);
-    if (FAILED(hr)) return false;
-
-    BSTR ns = SysAllocString(L"ROOT\\WMI");
-    hr = loc->ConnectServer(ns, nullptr, nullptr, nullptr,
-                            WBEM_FLAG_CONNECT_USE_MAX_WAIT,
-                            nullptr, nullptr, &g_wmiSvc);
-    SysFreeString(ns);
-    loc->Release();
-    return SUCCEEDED(hr) && g_wmiSvc != nullptr;
-}
-
-static std::vector<ThermalZone> WmiRead() {
-    std::vector<ThermalZone> out;
-    if (!g_wmiSvc) return out;
-
-    BSTR wql = SysAllocString(L"WQL");
-    BSTR q = SysAllocString(
-        L"SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
-    IEnumWbemClassObject* en = nullptr;
-    HRESULT hr = g_wmiSvc->ExecQuery(wql, q,
-        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en);
-    SysFreeString(wql); SysFreeString(q);
-    if (FAILED(hr)) return out;
-
-    for (;;) {
-        IWbemClassObject* obj = nullptr;
-        ULONG got = 0;
-        if (en->Next(WBEM_INFINITE, 1, &obj, &got) != S_OK || got == 0) break;
-
-        ThermalZone z;
-        VARIANT vn, vt;
-        VariantInit(&vn); VariantInit(&vt);
-
-        if (SUCCEEDED(obj->Get(L"InstanceName", 0, &vn, nullptr, nullptr))
-            && vn.vt == VT_BSTR)
-            z.name = WtoUtf8(vn.bstrVal);
-
-        double tenthsK = -1;
-        if (SUCCEEDED(obj->Get(L"CurrentTemperature", 0, &vt, nullptr, nullptr))) {
-            if (vt.vt == VT_I4)  tenthsK = vt.lVal;
-            if (vt.vt == VT_UI4) tenthsK = (double)vt.ulVal;
-            if (vt.vt == VT_R4)  tenthsK = vt.fltVal;
-            if (vt.vt == VT_R8)  tenthsK = vt.dblVal;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IWbemLocator, (void**)&loc))) {
+        IWbemServices* svc = nullptr;
+        BSTR ns = SysAllocString(L"root\\cimv2");
+        if (SUCCEEDED(loc->ConnectServer(ns, nullptr, nullptr, nullptr,
+                                         0, nullptr, nullptr, &svc))) {
+            IEnumWbemClassObject* en = nullptr;
+            BSTR q = SysAllocString(L"SELECT CurrentTemperature,InstanceName"
+                                    L" FROM MSAcpi_ThermalZoneTemperature");
+            if (SUCCEEDED(svc->ExecQuery(BSTR(L"WQL"), q,
+                                         WBEM_FLAG_FORWARD_ONLY, nullptr, &en))) {
+                IWbemClassObject* obj = nullptr;
+                ULONG n = 0;
+                int zone = 0;
+                while (en->Next(0, 1, &obj, &n) == S_OK && n) {
+                    VARIANT vt; VariantInit(&vt);
+                    if (SUCCEEDED(obj->Get(L"CurrentTemperature", 0, &vt, nullptr, nullptr))
+                        && vt.vt == VT_I4) {
+                        float t = (float)vt.lVal / 10.0f - 273.15f; // tenths of Kelvin
+                        VARIANT inst; VariantInit(&inst);
+                        char label[32];
+                        if (SUCCEEDED(obj->Get(L"InstanceName", 0, &inst, nullptr, nullptr))
+                            && inst.vt == VT_BSTR)
+                            std::snprintf(label, sizeof label, "ACPI %ls", inst.bstrVal);
+                        else
+                            std::snprintf(label, sizeof label, "ACPI zone %d", zone);
+                        VariantClear(&inst);
+                        Reading rd{ t, -1, "" };
+                        std::snprintf(rd.label, sizeof rd.label, "%s", label);
+                        out.push_back(rd);
+                        ok = true;
+                    }
+                    VariantClear(&vt);
+                    obj->Release();
+                    ++zone;
+                }
+                en->Release();
+            }
+            SysFreeString(q);
         }
-        VariantClear(&vn);
-        VariantClear(&vt);
-        obj->Release();
-
-        double t = tenthsK / 10.0 - 273.15;
-        if (t > -50.0 && t < 150.0) {
-            if (z.name.empty()) z.name = "Thermal zone";
-            z.celsius = t;
-            out.push_back(z);
-        }
+        SysFreeString(ns);
     }
-    en->Release();
-    return out;
+    if (loc) loc->Release();
+    if (uninit) CoUninitialize();
+    return ok;
 }
 
-// ---------- MSR: per-core temperature (Intel) ----------
+void Refresh(const CpuInfo& cpu, std::vector<Reading>& out) {
+    out.clear();
+    bool isAmd   = cpu.vendor.find("AMD") != std::string::npos
+                || cpu.vendor.find("AuthenticAMD") != std::string::npos;
+    bool isIntel = cpu.vendor.find("Intel") != std::string::npos
+                || cpu.vendor.find("GenuineIntel") != std::string::npos;
 
-static std::vector<ThermalZone> MsrReadIntel() {
-    std::vector<ThermalZone> out;
-    if (!gKernel.ok || !g_isIntel || g_cores == 0) return out;
-
-    // TjMax: MSR 0x1A2 bits 23:16, default to 100.
-    unsigned tjMax = 100;
-    unsigned long long ia2 = gKernel.Msr(0, 0x1A2);
-    if (ia2) {
-        unsigned t = (unsigned)((ia2 >> 16) & 0xFF);
-        if (t >= 70 && t <= 130) tjMax = t;
+    if (isAmd) {
+        if (AmdZen(cpu, out)) return;
+        if (AmdPreZen(out))   return;
+    } else if (isIntel) {
+        if (IntelPerCore(cpu, out)) return;
     }
-
-    for (unsigned c = 0; c < g_cores; ++c) {
-        unsigned long long st = gKernel.Msr(c, 0x19C); // IA32_THERM_STATUS
-        if (!st) continue;
-        unsigned reading = (unsigned)((st >> 16) & 0x7F);
-        double t = (double)tjMax - reading;
-        if (t < -50.0 || t > 150.0) continue;
-
-        char name[32];
-        std::snprintf(name, sizeof name, "CPU core #%u", c);
-        out.push_back({ name, t });
-    }
-    return out;
+    WmiAcpiZones(out);
 }
 
-// ---------- Public API ----------
-
-bool TempInit() {
-    DetectCpu();
-    return WmiInit();
-}
-
-std::vector<ThermalZone> TempRead() {
-    std::vector<ThermalZone> out;
-
-    // Prefer MSR readings on Intel when the kernel driver is available.
-    out = MsrReadIntel();
-
-    // Fall back / supplement with ACPI thermal zones via WMI.
-    auto zones = WmiRead();
-    for (auto& z : zones) out.push_back(std::move(z));
-
-    return out;
-}
+} // namespace temp

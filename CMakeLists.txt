@@ -7,12 +7,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(cmi
     src/main.cpp
     src/sys/cpu_info.cpp
-    src/sys/temp.cpp                # MSR temperature (Intel) + ACPI zones via WMI
-    src/sys/spd.cpp                 # SPD read over SMBus
-    src/sys/kernel/cmi_kernel.cpp   # WinRing0 wrapper (MSR + SMBus)
+    src/sys/temp.cpp
+    src/sys/spd.cpp
+    src/sys/kernel/cmi_kernel.cpp
     src/sys/resource.cpp
     src/asm/cpu_asm.S
-    resources.rc                    # exe icon
+    resources.rc
 )
 
 # so windres can find cmi.ico in the project root

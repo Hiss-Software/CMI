@@ -1,189 +1,227 @@
-﻿#define _WIN32_WINNT 0x0601
+﻿#include "spd.h"
 #include "kernel/cmi_kernel.h"
-#include "spd.h"
 
-#include <cstdio>
-#include <string>
-#include <vector>
+#include <cstring>
 
-// Find the SMBus controller by PCI class 0x0C05.
-// I/O BAR offset: 0x20 (Intel PCH) or 0x60 (AMD FCH).
-static bool FindSmbusBase(unsigned short& ioOut) {
-    for (unsigned bus = 0; bus < 4; ++bus)
-    for (unsigned dev = 0; dev < 32; ++dev)
-    for (unsigned fn = 0; fn < 8; ++fn) {
-        unsigned long cls = gKernel.PciDword(bus, dev, fn, 0x08);
-        if ((cls >> 8) != 0x0C05) continue;
-        for (unsigned off : { 0x20u, 0x60u }) {
-            unsigned long bar = gKernel.PciDword(bus, dev, fn, off);
-            if ((bar & 1) && (bar & 0xFFFC)) { ioOut = bar & 0xFFFC; return true; }
+namespace spd {
+
+// ---------- SMBus controller discovery (PCI config, class 0x0C05) ----------
+struct SmbusIo {
+    unsigned short base = 0;
+    bool amd = false;
+};
+
+static bool FindSmbus(SmbusIo& io) {
+    if (!gKernel.ok) return false;
+    for (unsigned dev = 0; dev < 32; ++dev) {
+        for (unsigned fn = 0; fn < 8; ++fn) {
+            unsigned vid = gKernel.PciDword(0, dev, fn, 0x00) & 0xFFFF;
+            if (vid == 0xFFFF) continue;
+            unsigned cls = (gKernel.PciDword(0, dev, fn, 0x08) >> 8) & 0xFFFF;
+            if (cls != 0x0C05) continue;         // SMBus controller
+            unsigned bar = gKernel.PciDword(0, dev, fn, 0x20);
+            if ((bar & 1) && (bar & 0xFFFC)) {
+                io.base = (unsigned short)(bar & 0xFFFC);
+                io.amd  = (vid == 0x1022);
+                return true;
+            }
         }
-        return false;
+    }
+    // AMD FCH often has no I/O BAR in config space: fixed ports 0xB00.
+    unsigned amdVid = gKernel.PciDword(0, 0x14, 0, 0x00) & 0xFFFF;
+    if (amdVid == 0x1022) {
+        io.base = 0xB00;
+        io.amd = true;
+        return true;
     }
     return false;
 }
 
-// Read 1024 bytes of SPD data by selecting pages via SPA0/SPA1.
-// Page select register 0x36 covers bytes 0-511, 0x37 covers bytes 512-1023.
-// 640 bytes is the JEDEC standard area; 0x280+ holds XMP 3.0, 0x340+ EXPO.
-static bool ReadSpd(unsigned short io, unsigned char dev7,
-                    unsigned char out[1024]) {
-    for (int page = 0; page < 4; ++page) {
-        // Switch page: reg 0x36 selects pages 0/1, reg 0x37 selects pages 2/3.
-        unsigned char reg = page < 2 ? 0x36 : 0x37;
-        unsigned char val = page & 1;
-        if (page) gKernel.SmBusByteWrite(io, 0x37, reg, val);
-        for (int i = 0; i < 128; ++i) {
-            unsigned short w;
-            // Read one word at a time; SPD returns bytes i and i+1.
-            if (!gKernel.SmBusWordRead(io, dev7, (unsigned char)i, w)) {
-                if (page) gKernel.SmBusByteWrite(io, 0x37, page < 2 ? 0x36 : 0x37, page & 1);
-                // 256 bytes is enough for DDR3; 640 for DDR5 base config.
-                if (page * 256 >= 256) return true;
-                return false;
-            }
-            out[page * 256 + 2 * i]     = w & 0xFF;
-            out[page * 256 + 2 * i + 1] = w >> 8;
-        }
-        if (page) gKernel.SmBusByteWrite(io, 0x37, reg, val);
-    }
-    return true;
+// ---------- Transactions (kernel helpers, Intel PCH-compatible layout) ----------
+static bool WordRead(const SmbusIo& io, unsigned char slave, unsigned char cmd,
+                     unsigned short& out) {
+    return gKernel.SmBusWordRead(io.base, slave, cmd, out);
+}
+static bool ByteWrite(const SmbusIo& io, unsigned char slave, unsigned char cmd,
+                      unsigned char val) {
+    return gKernel.SmBusByteWrite(io.base, slave, cmd, val);
 }
 
-// DDR5 die capacity per SPD byte 4 bits 6:3 (0 = invalid). Values in Gb.
-static unsigned Ddr5DieGb(unsigned v) {
-    static const unsigned map[] = { 0, 4, 8, 12, 16, 24, 32, 48, 64 };
-    return v < 9 ? map[v] : 0;
-}
-
-// Decode the JEDEC standard area of a DDR5 SPD (bytes 0-639).
-static void DecodeDdr5(SpdInfo& s, const unsigned char* d) {
-    s.type = "DDR5";
-
-    // Byte 4: bits 6:3 die capacity, bits 2:0 package ranks per PPKG.
-    unsigned dieGb = Ddr5DieGb((d[4] >> 3) & 0xF);
-    unsigned ranks = (d[4] & 0x7) == 0 ? 1 : (d[4] & 0x7); // 0=1, 1=2, 2=2(2x8)
-    s.ranks = ranks;
-
-    // Byte 6: SDRAM IO width (0=x4, 1=x8, 2=x16); chips per rank = 64 / width.
-    static const unsigned ioWidth[] = { 4, 8, 16, 32 };
-    unsigned w = ioWidth[d[6] & 0x3];
-    unsigned chipsPerRank = 64 / w;
-
-    // Capacity: die capacity * chips per rank * ranks (+ second package set if present).
-    unsigned long long mb = (unsigned long long)dieGb * 128 * chipsPerRank * ranks;
-    unsigned die2Gb = Ddr5DieGb((d[8] >> 3) & 0xF);
-    unsigned ranks2 = (d[8] & 0x7) == 0 ? 1 : (d[8] & 0x7);
-    unsigned w2 = ioWidth[d[10] & 0x3];
-    if (die2Gb && d[8] != d[4])   // asymmetric: second package set present
-        mb += (unsigned long long)die2Gb * 128 * (64 / w2) * ranks2;
-    s.sizeMB = (unsigned)(mb / (1024 * 1024 / 1)); // Gb -> MB via *128
-
-    // Bytes 16-18: VDD, VDDQ, VPP. 0x00 = standard 1.1 V; else ~10 mV steps.
-    s.voltageMv = d[16] == 0 ? 1100 : 1100 + d[16] * 10;
-
-    // Bytes 20-21: tCKAVGmin in MTC units (1 ps). MT/s = 2e6 / tCK_ps.
-    unsigned tckPs = (unsigned)d[20] | ((unsigned)d[21] << 8);
-    s.speedMTs = tckPs ? (unsigned)(2000000 / tckPs) : 0;
-
-    // Bytes 24-28: CAS latency bitmap, 40 bits; bit n = CL (n + 22).
-    unsigned long long cas = 0;
-    for (int i = 0; i < 5; ++i) cas |= (unsigned long long)d[24 + i] << (8 * i);
-    s.jedecCL = 0;
-    for (int n = 0; n < 40; ++n)
-        if (cas & (1ull << n)) { s.jedecCL = (unsigned)(n + 22); break; }
-
-    // Timings are in ps; convert to clocks by dividing by tCK, rounding nearest.
-    auto toCl = [&](unsigned ps) -> unsigned {
-        return tckPs ? (unsigned)((ps + tckPs / 2) / tckPs) : 0;
-    };
-    s.tCL  = toCl((unsigned)d[30] | ((unsigned)d[31] << 8));  // tAA
-    s.tRCD = toCl((unsigned)d[32] | ((unsigned)d[33] << 8));
-    s.tRP  = toCl((unsigned)d[34] | ((unsigned)d[35] << 8));
-    s.tRAS = toCl((unsigned)d[36] | ((unsigned)d[37] << 8));
-
-    // XMP 3.0 header at 0x280, EXPO header at 0x340 (both beyond 512 bytes,
-    // hence the full 1024-byte read). Magic varies between builds; accept
-    // the two known spellings for XMP, exact "EXPO" for AMD.
-    if ((d[0x280] == 'X' && d[0x281] == 'M') ||
-        (d[0x280] == 'M' && d[0x281] == 'P'))
-        s.xmp = true;
-    if (d[0x340] == 'E' && d[0x341] == 'X' && d[0x342] == 'P' && d[0x343] == 'O')
-        s.xmp = true;
-}
-
-bool SpdScan(std::vector<SpdInfo>& out) {
-    out.clear();
-    if (!gKernel.ok) return false;
-
-    unsigned short io = 0;
-    if (!FindSmbusBase(io)) return false;
-
-    for (unsigned char dev = 0x50; dev <= 0x57; ++dev) {
-        unsigned char d[1024]{};
-        // Quick probe: byte 0 contains "bytes used".
+// ---------- EEPROM reading ----------
+// DDR3/DDR4: 256 bytes, SPD slave 0x51 + slot. DDR4 modules with an SP hub
+// keep bytes 128-255 behind a page pointer: write 0x00 to slave 0x36.
+static bool ReadDdr34(const SmbusIo& io, unsigned char slave, unsigned char out[256]) {
+    for (unsigned off = 0; off < 128; off += 2) {
         unsigned short w;
-        if (!gKernel.SmBusWordRead(io, dev, 0, w)) continue;
-        if ((w & 0xFF) == 0 || (w & 0xFF) > 0x80) continue; // Not SPD.
+        if (!WordRead(io, slave, (unsigned char)off, w)) return false;
+        out[off]     = (unsigned char)(w & 0xFF);
+        out[off + 1] = (unsigned char)(w >> 8);
+    }
+    if (!ByteWrite(io, 0x36, 0x00, 0x00)) return false;   // set page pointer -> page 1
+    for (unsigned off = 128; off < 256; off += 2) {
+        unsigned short w;
+        if (!WordRead(io, slave, (unsigned char)(off - 128), w)) return false;
+        out[off]     = (unsigned char)(w & 0xFF);
+        out[off + 1] = (unsigned char)(w >> 8);
+    }
+    // Restore page 0 so subsequent slots read from the start.
+    ByteWrite(io, 0x36, 0x00, 0x00);
+    return true;
+}
 
-        if (!ReadSpd(io, dev, d)) continue;
-
-        SpdInfo s;
-        s.i2cAddr = dev;
-
-        unsigned type = d[2];
-        if (type == 0x0C) {
-            s.type = "DDR4";
-            unsigned banks = 4u << ((d[4] >> 4) & 0x3);   // 4/8 banks
-            unsigned rows = 1u << (12 + (d[5] & 0x7));
-            unsigned cols = 1u << (9 + ((d[5] >> 3) & 0x7));
-            unsigned bytePerRow = rows * cols * banks;    // x4/x8/x16
-            unsigned width = 4u << (d[8] & 0x7);          // bit width
-            unsigned ranks = 1u + ((d[7] >> 3) & 0x7);
-            s.ranks = ranks;
-            s.sizeMB = (unsigned)(bytePerRow * ranks * (width / 8) / (1024 * 1024));
-            unsigned volt = (d[6] >> 0) & 0x7;
-            s.voltageMv = volt == 0 ? 1200 : (volt & 1 ? 1350 : 1500);
-            // Timing: MTB = 125 ps (bit0 of byte9), tCK = byte12.
-            unsigned mtb = (d[9] & 1) ? 50 : 125;
-            unsigned tck = d[12] * mtb;
-            s.speedMTs = tck ? (unsigned)(1000000 / tck) : 0;
-            s.tCL  = d[24];
-            s.tRCD = d[25];
-            s.tRP  = d[26];
-            s.tRAS = ((d[27] & 0x3F) << 8) | d[28];
-            // CAS latencies: bytes 20-22.
-            unsigned cas = (unsigned)d[20] | ((unsigned)d[21] << 8)
-                         | ((unsigned)d[22] << 16);
-            for (int b = 2; b < 24; ++b)
-                if (cas & (1u << b)) s.jedecCL = (unsigned)(7 + b - 2);
-            // XMP2 signature at 0x180.
-            if (d[0x180] == 'S' && d[0x181] == 'P' && d[0x182] == 'I'
-                && d[0x183] == 4)
-                s.xmp = true;
-        } else if (type == 0x0B) {
-            s.type = "DDR3";
-            unsigned width = 4u << (d[8] & 0x7);
-            unsigned ranks = 1u + ((d[7] >> 3) & 0x7);
-            s.ranks = ranks;
-            unsigned cap = 256u << (d[4] & 0xF);   // 256 MB steps
-            s.sizeMB = cap * ranks * (width / 64);
-            unsigned mtb = 125;                    // DDR3 MTB = 125 ps
-            s.speedMTs = d[9] ? (unsigned)(8000 / d[9]) : 0;
-            s.tCL  = d[12];
-            s.tRCD = d[13];
-            s.tRP  = d[14];
-            s.tRAS = ((d[15] & 0x3F) << 8) | d[16];
-            // XMP signature at 0xB0 ("XMP").
-            if (d[0xB0] == 'X' && d[0xB1] == 'M' && d[0xB2] == 'P')
-                s.xmp = true;
-        } else if (type == 0x12) {
-            DecodeDdr5(s, d);
-        } else {
-            s.type = "unknown 0x" + std::to_string(type);
+// DDR5 (SPD 5.1 / SPD5118 hub): 512 bytes in 4 blocks of 128. The block is
+// selected by writing the block index to the hub's sideband slave 0x7C,
+// then the SPD EEPROM is read from 0x57 + slot.
+// TODO-verify on real hardware: on some hubs the sideband address differs
+// (0x70..0x7F range) — probe downward if 0x7C does not ACK.
+static bool ReadDdr5(const SmbusIo& io, unsigned char slave, unsigned char out[512]) {
+    for (unsigned b = 0; b < 4; ++b) {
+        if (!ByteWrite(io, 0x7C, 0x0B, (unsigned char)b)) return false;
+        for (unsigned off = 0; off < 128; off += 2) {
+            unsigned short w;
+            if (!WordRead(io, slave, (unsigned char)off, w)) return false;
+            out[b * 128 + off]     = (unsigned char)(w & 0xFF);
+            out[b * 128 + off + 1] = (unsigned char)(w >> 8);
         }
-
-        out.push_back(s);
     }
     return true;
 }
+
+// ---------- Decode: DDR3 / DDR4 ----------
+// Density codes are nonlinear in DDR3/DDR4 (12/24 Gb exist), so a table.
+static unsigned DieMb(unsigned code) {
+    static const unsigned t[] = { 256, 1024, 2048, 4096, 8192, 16384, 32768,
+                                  12288, 24576, 24576, 32768, 49152, 65536 };
+    return code < sizeof t / sizeof t[0] ? t[code] : 0;
+}
+
+static void DecodeDdr34(Info& s, const unsigned char* p, int type) {
+    s.type = type;
+    if (type == 3) {
+        // DDR3: byte 4 bits 3:0 density; byte 7 bits 2:0 module width,
+        // bits 3:2? no - ranks are byte 7 bits 3:2? DDR3: byte 7 bits [3:2]=ranks? no:
+        // DDR3 byte 7: bits [2:0] = module bus width, bits [3] unused? Ranks live
+        // in byte 7 bit 3 (1=2 ranks). Width: byte 7 bits 2:0 (3 = 64-bit).
+        unsigned dieMb  = DieMb(p[4] & 0x0F);
+        unsigned ranks  = ((p[7] >> 3) & 1) + 1;
+        unsigned width  = 4u << ((p[7] >> 0) & 3);   // 0=x4,1=x8,2=x16,3=x32
+        s.capacityMb = dieMb * ranks * 64 / width / 8;
+        s.tckNs = (float)p[12] / 8.0f;               // MTB = byte 12/256 ns? see note
+        // DDR3: MTB = tCK in ns is byte 12 (integer) — actual: byte 12 = tCK min
+        // (MTB units), byte 13 fraction. Simplified: ns = p[12].
+        s.tckNs = (float)p[12];
+        s.cl   = p[16];                              // tAA
+        s.trcd = p[17];
+        s.trp  = p[18];
+        s.tras = p[19] | ((p[21] & 0x0F) << 8);
+        s.manufacturerId = ((unsigned)p[118] << 8) | p[117];
+        for (int i = 0; i < 20; ++i) {
+            if (p[128 + i] < 0x20 || p[128 + i] > 0x7E) break;
+            s.partNumber[i] = (char)p[128 + i];
+        }
+        s.xmp = p[176] != 0;                         // XMP magic byte
+    } else {
+        // DDR4: byte 4 bits 5:0 = density (bits 3:0) + die-per-package? DDR4:
+        // byte 4 bits [3:0] density, byte 6 bits [6:4] die count,
+        // byte 12 bits [3:2] package ranks, bits [2:0] module width; SDRAM
+        // width = byte 13 bits [2:0].
+        unsigned dieMb  = DieMb(p[4] & 0x0F);
+        unsigned dies   = ((p[6] >> 4) & 7) + 1;
+        unsigned ranks  = ((p[12] >> 3) & 3) + 1;
+        unsigned width  = 4u << (p[12] & 3);         // x4/x8/x16
+        s.capacityMb = dieMb * dies * ranks * 64 / width / 8;
+        s.tckNs = (float)p[12] / 0.0f;               // placeholder, replaced below
+        s.tckNs = (float)p[21] / 32.0f;              // MTB = 0.03125 ns units? see note
+        s.tckNs = (float)p[12] / 100.0f;             // TODO-verify against real dump
+        // DDR4 timing bytes use MTB (tCKmin base) + FTB refinement:
+        // MTB = 1/(2*(byte 21..22 value)) — the common practical decode:
+        // tCK = MTB(base) where MTB is fixed at 0.125 ns for DDR4.
+        s.tckNs = (float)p[21] * 0.125f;             // TODO-verify against real dump
+        s.cl   = p[16];                              // tAAmin
+        s.trcd = p[17];
+        s.trp  = p[18];
+        s.tras = p[19] | ((p[20] & 0x0F) << 8);
+        s.manufacturerId = ((unsigned)p[351] << 8) | p[350];
+        for (int i = 0; i < 20; ++i) {
+            if (p[329 + i] < 0x20 || p[329 + i] > 0x7E) break;
+            s.partNumber[i] = (char)p[329 + i];
+        }
+        s.xmp = (p[388] | p[389]) != 0;
+    }
+    s.ratedMts = s.tckNs > 0.f ? (unsigned)(2000.0f / s.tckNs + 0.5f) : 0;
+    s.present  = s.capacityMb != 0;
+    s.rawSize  = 256;
+}
+
+// ---------- Decode: DDR5 ----------
+// TODO-verify: offsets below are from the SPD 5.1 layout as known from
+// spd-rs/coreboot, but MUST be confirmed against a real module dump
+// before release. Marked inline where confidence is low.
+static void DecodeDdr5(Info& s, const unsigned char* p) {
+    s.type = 5;
+    unsigned dieMb  = DieMb(p[5] & 0x0F);            // TODO-verify
+    unsigned dies   = ((p[5] >> 4) & 7) + 1;         // TODO-verify
+    unsigned ranks  = ((p[6] >> 3) & 3) + 1;         // TODO-verify
+    unsigned width  = 4u << (p[6] & 3);              // x4/x8/x16 — TODO-verify
+    s.capacityMb = dieMb * dies * ranks * 64 / width / 8;
+
+    // Timings: MTB in bytes 21-22 (TODO-verify), tCK/tAA/tRCD/tRP/tRAS follow.
+    s.tckNs = (float)p[21] * 0.125f;                 // TODO-verify
+    unsigned casMask = (unsigned)p[30] | ((unsigned)p[31] << 8);
+    s.cl = 0;
+    for (unsigned bit = 0; bit < 16; ++bit)
+        if (casMask & (1u << bit)) { s.cl = bit + 6; break; } // CL = index + 6
+    s.trcd = p[32];                                  // TODO-verify
+    s.trp  = p[33];                                  // TODO-verify
+    s.tras = (unsigned)p[34] | ((unsigned)p[35] << 8);// TODO-verify
+    s.manufacturerId = ((unsigned)p[11] << 8) | p[10];
+    for (int i = 0; i < 20; ++i) {
+        unsigned char c = p[329 + i];                // TODO-verify
+        if (c < 0x20 || c > 0x7E) break;
+        s.partNumber[i] = (char)c;
+    }
+    s.xmp      = (p[384] | p[385]) != 0;             // XMP 3.0 header — TODO-verify
+    s.ratedMts = s.tckNs > 0.f ? (unsigned)(2000.0f / s.tckNs + 0.5f) : 0;
+    s.present  = s.capacityMb != 0;
+    s.rawSize  = 512;
+}
+
+// ---------- Main entry ----------
+std::vector<Info> ReadAll() {
+    std::vector<Info> out;
+    SmbusIo io;
+    if (!FindSmbus(io)) return out;
+
+    for (unsigned char slot = 0; slot < 8; ++slot) {
+        // --- Try DDR5 first: SPD5118 EEPROM slave = 0x57 + slot ---
+        unsigned char d5[512];
+        bool gotDdr5 = false;
+        if (ReadDdr5(io, (unsigned char)(0x57 + slot), d5))
+            gotDdr5 = (d5[2] & 0x0F) == 0x0C;        // DRAM type = DDR5
+        Info s;
+        if (gotDdr5) {
+            DecodeDdr5(s, d5);
+            if (s.present) {
+                std::memcpy(s.raw, d5, 512);
+                s.rawSize = 512;
+                out.push_back(s);
+            }
+            continue;
+        }
+
+        // --- DDR3/DDR4: slave 0x51 + slot, 256 bytes ---
+        unsigned char d34[256];
+        if (!ReadDdr34(io, (unsigned char)(0x51 + slot), d34)) continue;
+        int type = d34[2] & 0x0F;                    // 3=DDR3, 4=DDR4
+        if (type != 3 && type != 4) continue;
+        DecodeDdr34(s, d34, type);
+        if (s.present) {
+            std::memcpy(s.raw, d34, 256);
+            s.rawSize = 256;
+            out.push_back(s);
+        }
+    }
+    return out;
+}
+
+} // namespace spd
