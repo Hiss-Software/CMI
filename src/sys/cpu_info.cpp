@@ -262,6 +262,18 @@ static std::string MemArrayEccStr(uint8_t v) {
     }
 }
 
+static std::string ChannelModeName(int n) {
+    switch (n) {
+    case 1:  return "Single";
+    case 2:  return "Dual";
+    case 3:  return "Triple";
+    case 4:  return "Quad";
+    case 6:  return "Hexa";
+    case 8:  return "Octa";
+    default: return std::to_string(n) + "-channel";
+    }
+}
+
 // Module size: WORD at 0x0C (bit 15 = KB units), extended DWORD at 0x1F (2.7+), bits 30:0 = MB.
 static int DimmSize(const uint8_t* f, uint8_t length) {
     uint16_t raw = Rd16(f + 0x0C);
@@ -272,6 +284,50 @@ static int DimmSize(const uint8_t* f, uint8_t length) {
     }
     if (raw == 0) return 0;
     return (raw & 0x8000) ? (int)((raw & 0x7FFF) / 1024) : (int)(raw & 0x7FFF);
+}
+
+// Channel count from SMBIOS Device Set values (type 17, offset 0x0F):
+// modules sharing a nonzero set number sit on the same channel.
+static void ComputeChannels(CpuInfo& c) {
+    c.memChannels = 0;
+    c.memChannelMode.clear();
+    c.memChannelNote.clear();
+    if (c.dimms.empty()) {
+        c.memChannelMode = "n/a";
+        return;
+    }
+
+    std::vector<uint16_t> sets;
+    bool anyNonZero = false;
+    for (const auto& d : c.dimms) {
+        if (d.deviceSet == 0) continue;
+        anyNonZero = true;
+        if (std::find(sets.begin(), sets.end(), d.deviceSet) == sets.end())
+            sets.push_back(d.deviceSet);
+    }
+
+    if (anyNonZero) {
+        // Devices with a set number may form pairs; single devices form
+        // their own channel. Count: one channel per distinct set, plus
+        // one channel per module with set == 0 that is populated.
+        int singletons = 0;
+        for (const auto& d : c.dimms)
+            if (d.deviceSet == 0) ++singletons;
+        c.memChannels = (int)sets.size() + singletons;
+        c.memChannelNote = "from SMBIOS Device Set";
+    } else {
+        // Firmware did not fill Device Set (common on many boards).
+        // Fall back to a heuristic on populated module count.
+        if (c.dimms.size() == 1) {
+            c.memChannels = 1;
+            c.memChannelNote = "one module populated";
+        } else {
+            c.memChannels = 0;
+            c.memChannelNote = "unknown (SMBIOS Device Set not filled)";
+        }
+    }
+
+    c.memChannelMode = c.memChannels > 0 ? ChannelModeName(c.memChannels) : "Unknown";
 }
 
 // SMBIOS type 17 layout (DSP0139):
@@ -387,6 +443,11 @@ static void ParseSmbios(CpuInfo& c) {
             d.manufacturer   = str(f[0x17]);
             d.serial         = str(f[0x18]);
             d.partNumber     = str(f[0x1A]);
+            // Device Set: modules with the same nonzero number share a channel.
+            if (length >= 0x11) {
+                uint16_t ds = Rd16(f + 0x0F);
+                d.deviceSet = (ds == 0xFFFF) ? 0 : ds;
+            }
             if (length >= 0x1F)
                 d.ranks = f[0x1E] & 0xF;
             if (length >= 0x25) {
@@ -412,6 +473,8 @@ static void ParseSmbios(CpuInfo& c) {
         off = q + 2;
         if (off >= end) break;
     }
+
+    ComputeChannels(c);
 }
 
 // ---------- UEFI NVRAM ----------

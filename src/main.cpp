@@ -384,6 +384,20 @@ static std::vector<Block> BuildMemory(const CpuInfo& i) {
         bar("Usage", used, COL_NEON);
     }
 
+    sec("Memory mode");
+    {
+        std::string ch = i.memChannelMode.empty() ? "n/a" : i.memChannelMode;
+        if (i.memChannels > 0)
+            ch += " (" + std::to_string(i.memChannels) + " channel"
+                + (i.memChannels > 1 ? "s" : "") + ")";
+        kv("Channel mode", ch);
+        kv("Source", i.memChannelNote.empty() ? "n/a" : i.memChannelNote);
+        // Populated vs total slots, when the firmware reports both.
+        if (i.memArray.slots)
+            kv("Populated slots",
+               std::to_string(i.dimms.size()) + " of " + std::to_string(i.memArray.slots));
+    }
+
     if (!i.memArray.location.empty() || i.memArray.slots) {
         sec("Memory array (SMBIOS type 16)");
         kv("Location", i.memArray.location.empty() ? "n/a" : i.memArray.location);
@@ -398,7 +412,8 @@ static std::vector<Block> BuildMemory(const CpuInfo& i) {
         kv("Info", "no modules reported");
     } else {
         Block t{ 3, "", "", 0, {}, {}, {} };
-        t.headers = { "Slot", "Size", "Type", "MT/s conf/max", "Ranks", "Part number", "Serial" };
+        t.headers = { "Slot", "Size", "Type", "MT/s conf/max",
+                      "Ranks", "Manufacturer", "Part number", "Serial" };
         for (const auto& d : i.dimms) {
             char sp[64];
             std::snprintf(sp, sizeof sp, "%u / %u", d.confMTs, d.maxMTs);
@@ -409,6 +424,7 @@ static std::vector<Block> BuildMemory(const CpuInfo& i) {
                 d.memType.empty() ? "n/a" : d.memType,
                 sp,
                 rk,
+                d.manufacturer.empty() ? "n/a" : d.manufacturer,
                 d.partNumber.empty() ? "n/a" : d.partNumber,
                 d.serial.empty() ? "n/a" : d.serial,
             });
@@ -416,12 +432,14 @@ static std::vector<Block> BuildMemory(const CpuInfo& i) {
         b.push_back(t);
 
         for (const auto& d : i.dimms) {
-            char v[160];
-            std::snprintf(v, sizeof v, "%s, %s, total %d / data %d bit, %u-%u mV (conf %u)",
+            char v[192];
+            std::snprintf(v, sizeof v,
+                "%s, %s, total %d / data %d bit, %u-%u mV (conf %u), set %u",
                 d.typeDetail.empty() ? "-" : d.typeDetail.c_str(),
                 d.formFactor.empty() ? "-" : d.formFactor.c_str(),
                 d.totalWidthBits, d.dataWidthBits,
-                d.minVoltageMv, d.maxVoltageMv, d.confVoltageMv);
+                d.minVoltageMv, d.maxVoltageMv, d.confVoltageMv,
+                (unsigned)d.deviceSet);
             kv(d.locator.empty() ? d.bankLocator : d.locator, v);
         }
     }

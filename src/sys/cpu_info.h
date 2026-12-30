@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <string>
 #include <vector>
+#include <cstdint>
 
 struct CacheInfo {
     std::string name;     // "L1 Data", "L1 Instruction", "L2", "L3"
@@ -42,6 +43,7 @@ struct DimmInfo {
     int         dataWidthBits = 0;
     int         ranks = 0;      // 0 = unknown
     unsigned    minVoltageMv = 0, maxVoltageMv = 0, confVoltageMv = 0;
+    uint16_t    deviceSet = 0;  // SMBIOS 0x0F: same nonzero value = same channel
 };
 
 // SMBIOS type 16: physical memory array.
@@ -119,6 +121,9 @@ struct CpuInfo {
     unsigned long long ramTotalMB = 0, ramFreeMB = 0;
     std::vector<DimmInfo> dimms;
     MemArrayInfo memArray;
+    int         memChannels  = 0;       // 1/2/4/..., 0 = unknown
+    std::string memChannelMode;         // "Single" / "Dual" / "Quad" / ... / "Unknown"
+    std::string memChannelNote;         // how the estimate was derived
 
     // GPU
     std::vector<GpuInfo> gpus;
