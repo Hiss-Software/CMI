@@ -3,7 +3,10 @@
 #include <string>
 #include <vector>
 
-// Thin wrapper around WinRing0 (WinRing0x64.dll + WinRing0x64.sys next to exe).
+#include "sys/resource.h"
+
+// Thin wrapper around WinRing0 (WinRing0x64.dll + WinRing0x64.sys,
+// packed inside resources.dll and extracted to %TEMP%\cmi_res).
 // Provides MSR / PCI config / port I/O access (for SMBus).
 struct KernelAccess {
     HMODULE dll = nullptr;
@@ -39,11 +42,25 @@ struct KernelAccess {
     bool SmBusByteWrite(unsigned short io, unsigned char dev7,
                         unsigned char cmd, unsigned char val);
 
-
     bool Init() {
         if (ok) return true;
-        dll = LoadLibraryW(L"WinRing0x64.dll");
-        if (!dll) { lastError = "WinRing0x64.dll not found next to cmi.exe"; return false; }
+
+        // Preferred: extract WinRing0 from resources.dll and load by full path.
+        std::wstring dllPath;
+        if (res::LoadModule()) {
+            std::wstring dir = res::EnsureWinRing0(); // extracts dll + sys
+            if (!dir.empty())
+                dllPath = res::WinRing0DllPath();
+        }
+        // Fallback (dev builds without resources.dll): next to the exe / PATH.
+        dll = !dllPath.empty()
+            ? LoadLibraryW(dllPath.c_str())
+            : LoadLibraryW(L"WinRing0x64.dll");
+        if (!dll) {
+            lastError = "WinRing0x64.dll not found "
+                        "(resources.dll missing or extraction failed)";
+            return false;
+        }
 
         auto load = [&](const char* name, void** dst) {
             *dst = (void*)GetProcAddress(dll, name);
@@ -77,7 +94,10 @@ struct KernelAccess {
         return true;
     }
 
-    ~KernelAccess() { if (ok && DeinitializeOls) DeinitializeOls(); if (dll) FreeLibrary(dll); }
+    ~KernelAccess() {
+        if (ok && DeinitializeOls) DeinitializeOls();
+        if (dll) FreeLibrary(dll);
+    }
 
     unsigned long long Msr(unsigned proc, unsigned index) {
         if (!ok) return 0;

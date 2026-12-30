@@ -1,0 +1,6 @@
+#include "resource.h"
+
+IDR_WINRING0_DLL  RCDATA "WinRing0x64.dll"
+IDR_WINRING0_SYS  RCDATA "WinRing0x64.sys"
+IDR_FONT_ORBITRON RCDATA "Orbitron-VariableFont_wght.ttf"
+IDR_FONT_EXO2     RCDATA "Exo2-VariableFont_wght.ttf"

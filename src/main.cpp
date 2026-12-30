@@ -1,4 +1,5 @@
 ﻿#include "sys/cpu_info.h"
+#include "sys/resource.h"
 #include "raylib.h"
 #include "rlgl.h"
 
@@ -103,26 +104,59 @@ static std::vector<int> UiCodepoints() {
 }
 
 static Font LoadUiFont() {
+    std::printf("[font] LoadUiFont: enter\n"); std::fflush(stdout);
+    std::vector<int> cps = UiCodepoints();
+
+    if (res::LoadModule()) {
+        std::printf("[font] resources.dll loaded\n"); std::fflush(stdout);
+        std::vector<uint8_t> data = res::Data(IDR_FONT_EXO2);
+        std::printf("[font] Exo2 blob: %zu bytes\n", data.size()); std::fflush(stdout);
+        if (!data.empty()) {
+            Font f = LoadFontFromMemory(".ttf", data.data(), (int)data.size(),
+                                        64, cps.data(), (int)cps.size());
+            std::printf("[font] Exo2 LoadFontFromMemory done, tex=%u\n", f.texture.id);
+            std::fflush(stdout);
+            if (f.texture.id != 0 && f.texture.id != GetFontDefault().texture.id)
+                return f;
+        }
+    }
+
     const char* candidates[] = {
         "Exo2-VariableFont_wght.ttf",
         "C:/Windows/Fonts/segoeui.ttf",
         "C:/Windows/Fonts/arial.ttf",
         "C:/Windows/Fonts/consola.ttf",
     };
-    std::vector<int> cps = UiCodepoints();
     Font fallback = GetFontDefault();
     for (const char* path : candidates) {
+        std::printf("[font] trying %s\n", path); std::fflush(stdout);
         Font f = LoadFontEx(path, 64, cps.data(), (int)cps.size());
-        if (f.texture.id != 0 && f.texture.id != fallback.texture.id)
+        if (f.texture.id != 0 && f.texture.id != fallback.texture.id) {
+            std::printf("[font] loaded from file\n"); std::fflush(stdout);
             return f;
+        }
     }
     return fallback;
 }
 
 static Font LoadTitleFont() {
+    std::printf("[font] LoadTitleFont: enter\n"); std::fflush(stdout);
+    if (res::LoadModule()) {
+        std::vector<uint8_t> data = res::Data(IDR_FONT_ORBITRON);
+        std::printf("[font] Orbitron blob: %zu bytes\n", data.size()); std::fflush(stdout);
+        if (!data.empty()) {
+            Font f = LoadFontFromMemory(".ttf", data.data(), (int)data.size(),
+                                        48, nullptr, 0);
+            std::printf("[font] Orbitron LoadFontFromMemory done, tex=%u\n", f.texture.id);
+            std::fflush(stdout);
+            if (f.texture.id != 0 && f.texture.id != GetFontDefault().texture.id)
+                return f;
+        }
+    }
     Font f = LoadFontEx("Orbitron-VariableFont_wght.ttf", 48, nullptr, 0);
     return f.texture.id != 0 ? f : gUiFont;
 }
+
 
 // ---------- Fan animation ----------
 
@@ -476,9 +510,10 @@ static std::vector<Block> BuildAbout(const CpuInfo&) {
 
     sec("About");
     kv("Project", "CMI - CPUMoreInfo");
-    kv("Version", "0.6.0");
+    kv("Version", "0.7.0");
     kv("Build", __DATE__ " " __TIME__);
     kv("Language", "C++23 / CMake / Ninja / raylib / x86-64 asm layer");
+    kv("Resources", "resources.dll: fonts + WinRing0 driver files (RCDATA)");
     kv("Technique",
        "CPUID (asm), GetSystemFirmwareTable (RSMB), RelationCache topology, "
        "CallNtPowerInformation per-core, GetSystemTimes");

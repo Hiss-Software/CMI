@@ -10,6 +10,7 @@ add_executable(cmi
     src/sys/temp.cpp                # MSR temperature (Intel) + ACPI zones via WMI
     src/sys/spd.cpp                 # SPD read over SMBus
     src/sys/kernel/cmi_kernel.cpp   # WinRing0 wrapper (MSR + SMBus)
+    src/sys/resource.cpp
     src/asm/cpu_asm.S
     resources.rc                    # exe icon
 )
@@ -22,6 +23,26 @@ target_include_directories(cmi PRIVATE src)
 
 # --- raylib: system package only (no fetching, no vendored sources) ---
 find_package(raylib REQUIRED)
+
+# --- resources.dll: fonts, WinRing0 driver files, all RCDATA ---
+add_library(cmi_resources SHARED
+    src/sys/resources_dll.cpp
+    src/sys/resources_dll.rc)
+set_source_files_properties(src/sys/resources_dll.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/WinRing0x64.dll;${CMAKE_SOURCE_DIR}/WinRing0x64.sys;${CMAKE_SOURCE_DIR}/Orbitron-VariableFont_wght.ttf;${CMAKE_SOURCE_DIR}/Exo2-VariableFont_wght.ttf")
+
+# MinGW adds "lib" prefix and the target name to SHARED libraries by default;
+# we need the file to be exactly "resources.dll" next to cmi.exe.
+set_target_properties(cmi_resources PROPERTIES
+    OUTPUT_NAME "resources"
+    PREFIX "")
+
+add_dependencies(cmi cmi_resources)
+
+add_custom_command(TARGET cmi_resources POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:cmi_resources> $<TARGET_FILE_DIR:cmi>
+    COMMENT "Copying resources.dll next to cmi.exe")
 
 target_link_libraries(cmi PRIVATE
     raylib
