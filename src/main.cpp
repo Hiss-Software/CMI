@@ -1,5 +1,6 @@
 ﻿#include "sys/cpu_info.h"
 #include "sys/resource.h"
+#include "sys/live.h"
 #include "sys/temp.h"
 #include "sys/spd.h"
 #include "raylib.h"
@@ -267,16 +268,20 @@ static std::vector<Block> BuildCpu(const CpuInfo& i) {
     kv("TSC estimate", MHzStr(i.tscMHz));
 
     if (!i.coreClocks.empty()) {
+        live::Snapshot lv = live::Get();
         sec("Per-core frequency (live)");
         Block t{ 3, "", "", 0, {}, {}, {} };
-        t.headers = { "Core", "Current", "Max", "Load est." };
+        t.headers = { "Core", "Current", "Max", "Usage" };
         for (const auto& cc : i.coreClocks) {
             char cur[32], mx[32], ld[32];
             std::snprintf(cur, sizeof cur, "%.0f MHz", cc.curMHz);
             std::snprintf(mx, sizeof mx, "%u MHz", cc.maxMHz);
-            double est = cc.maxMHz > 0 ? 100.0 * cc.curMHz / (double)cc.maxMHz : 0.0;
-            if (est > 100.0) est = 100.0;
-            std::snprintf(ld, sizeof ld, "%d %%", (int)est);
+            double u = -1.0;
+            if (lv.perCoreUsage && cc.number < lv.cores.size()
+                && lv.cores[cc.number].number == cc.number)
+                u = lv.cores[cc.number].usage;
+            if (u >= 0.0) std::snprintf(ld, sizeof ld, "%d %%", (int)(u + 0.5));
+            else          std::snprintf(ld, sizeof ld, "n/a");
             t.tableRows.push_back({ "#" + std::to_string(cc.number), cur, mx, ld });
         }
         b.push_back(t);
@@ -285,25 +290,26 @@ static std::vector<Block> BuildCpu(const CpuInfo& i) {
     // Live temperatures: Intel per-core MSR, AMD Zen Tctl per CCD,
     // pre-Zen NB register, ACPI zones as the last resort (see temp.cpp).
     sec("Temperatures (live)");
-    const auto& temps = CpuTemps();
-    if (temps.empty()) {
-        kv("Info", "not available (run as Administrator)");
-    } else {
-        Block t{ 3, "", "", 0, {}, {}, {} };
-        t.headers = { "Source", "Temperature" };
-        for (const auto& r : temps) {
-            char tv[32];
-            std::snprintf(tv, sizeof tv, "%.1f C", r.celsius);
-            t.tableRows.push_back({ r.label, tv });
+    {
+        const auto& temps = CpuTemps();
+        if (temps.empty()) {
+            kv("Info", "not available (run as Administrator)");
+        } else {
+            Block t{ 3, "", "", 0, {}, {}, {} };
+            t.headers = { "Source", "Temperature" };
+            for (const auto& r : temps) {
+                char tv[32];
+                std::snprintf(tv, sizeof tv, "%.1f C", r.celsius);
+                t.tableRows.push_back({ r.label, tv });
+            }
+            b.push_back(t);
         }
-        b.push_back(t);
     }
 
     sec("Load");
     bar("CPU usage", i.cpuUsage, COL_NEON);
     return b;
 }
-
 
 static std::vector<Block> BuildCaches(const CpuInfo& i) {
     std::vector<Block> b;
@@ -497,39 +503,40 @@ static std::vector<Block> BuildMemory(const CpuInfo& i) {
             kv(d.locator.empty() ? d.bankLocator : d.locator, v);
         }
     }
-
     // Raw SPD data read over SMBus through the kernel driver.
     // Collected once at startup (see cpu_info.cpp, RefreshDynamic).
     sec("SPD (SMBus direct read)");
-    const auto& modules = CpuSpd();
-    if (modules.empty()) {
-        kv("Info", "not available (run as Administrator)");
-    } else {
-        Block t{ 3, "", "", 0, {}, {}, {} };
-        t.headers = { "Module", "Type", "Size", "Timings", "Rated", "XMP", "Part number" };
-        for (size_t n = 0; n < modules.size(); ++n) {
-            const auto& s = modules[n];
-            char cap[32], tm[48], rt[32];
-            std::snprintf(cap, sizeof cap, "%u MB", s.capacityMb);
-            std::snprintf(tm, sizeof tm, "CL %u-%u-%u-%u", s.cl, s.trcd, s.trp, s.tras);
-            std::snprintf(rt, sizeof rt, "%u MT/s", s.ratedMts);
-            const char* ty = s.type == 5 ? "DDR5" : s.type == 4 ? "DDR4"
-                           : s.type == 3 ? "DDR3" : "n/a";
-            t.tableRows.push_back({
-                "#" + std::to_string(n),
-                ty,
-                cap,
-                tm,
-                rt,
-                s.xmp ? "Yes" : "No",
-                s.partNumber[0] ? s.partNumber : "n/a",
-            });
+    {
+        const auto& modules = CpuSpd();
+        if (modules.empty()) {
+            kv("Info", "not available (run as Administrator)");
+        } else {
+            Block t{ 3, "", "", 0, {}, {}, {} };
+            t.headers = { "Module", "Type", "Size", "Timings", "Rated", "XMP", "Part number" };
+            for (size_t n = 0; n < modules.size(); ++n) {
+                const auto& s = modules[n];
+                char cap[32], tm[48], rt[32];
+                std::snprintf(cap, sizeof cap, "%u MB", s.capacityMb);
+                std::snprintf(tm, sizeof tm, "CL %u-%u-%u-%u", s.cl, s.trcd, s.trp, s.tras);
+                std::snprintf(rt, sizeof rt, "%u MT/s", s.ratedMts);
+                const char* ty = s.type == 5 ? "DDR5" : s.type == 4 ? "DDR4"
+                               : s.type == 3 ? "DDR3" : "n/a";
+                t.tableRows.push_back({
+                    "#" + std::to_string(n),
+                    ty,
+                    cap,
+                    tm,
+                    rt,
+                    s.xmp ? "Yes" : "No",
+                    s.partNumber[0] ? s.partNumber : "n/a",
+                });
+            }
+            b.push_back(t);
         }
-        b.push_back(t);
     }
+
     return b;
 }
-
 
 static std::vector<Block> BuildGraphics(const CpuInfo& i) {
     std::vector<Block> b;

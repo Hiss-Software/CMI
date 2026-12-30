@@ -1,6 +1,7 @@
 ﻿#define _WIN32_WINNT 0x0601
 #include "cpu_info.h"
 
+#include "live.h"
 #include "temp.h"
 #include "spd.h"
 #include "kernel/cmi_kernel.h"
@@ -877,29 +878,27 @@ CpuInfo CollectCpuInfo() {
     ReadGpus(c);
     ReadOs(c);
     ReadMemory(c.ramTotalMB, c.ramFreeMB);
+    live::Start(c.baseMHz);   // background sampler: real clocks + per-core load
     c.RefreshDynamic();
     return c;
 }
 
 void CpuInfo::RefreshDynamic() {
-    std::vector<CoreClock> tmp;
-    ReadCoreClocks(tmp);
-    if (!tmp.empty()) {
-        coreClocks = tmp;
-        maxMHz = tmp[0].maxMHz;
-        if (tmp[0].curMHz > 0) curMHz = tmp[0].curMHz;
+    // Live clocks and load come from the background sampler (live.cpp):
+    // per-core usage from NtQuerySystemInformation deltas, per-core
+    // frequency from APERF/MPERF MSR deltas scaled by the base clock.
+    // The old CallNtPowerInformation CurrentMhz is a requested P-state
+    // and often stays pinned at MaxMhz - that is why the values never
+    // moved before.
+    live::Snapshot ls = live::Get();
+    cpuUsage = ls.cpuUsage;
+    if (!ls.cores.empty()) {
+        coreClocks.clear();
+        for (const auto& cs : ls.cores)
+            coreClocks.push_back(CoreClock{ cs.number, cs.maxMHz, (double)cs.curMHz });
+        maxMHz = ls.cores[0].maxMHz;
+        if (ls.cores[0].curMHz > 0) curMHz = ls.cores[0].curMHz;
     }
-
-    static FILETIME pi{}, ki{}, ui{};
-    FILETIME id{}, ke{}, us{};
-    GetSystemTimes(&id, &ke, &us);
-    auto to64 = [](const FILETIME& ft) {
-        return (unsigned long long)ft.dwLowDateTime | ((unsigned long long)ft.dwHighDateTime << 32);
-    };
-    unsigned long long dIdle = to64(id) - to64(pi);
-    unsigned long long dTot  = (to64(ke) - to64(ki)) + (to64(us) - to64(ui));
-    if (dTot > 0) cpuUsage = 100.0 * (1.0 - double(dIdle) / double(dTot));
-    pi = id; ki = ke; ui = us;
 
     unsigned long long total = 0, freeB = 0;
     ReadMemory(total, freeB);

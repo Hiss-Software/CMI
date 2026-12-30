@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(cmi
     src/main.cpp
     src/sys/cpu_info.cpp
+    src/sys/live.cpp
     src/sys/temp.cpp
     src/sys/spd.cpp
     src/sys/kernel/cmi_kernel.cpp
